@@ -49,6 +49,8 @@ hc05 COM5 -Fin CRLF       fin de ligne envoyée : LF (défaut), CRLF, CR ou AUCU
   - Si le robot envoie sa télémétrie (voir plus bas), les curseurs prennent les vraies vitesses du robot à la connexion, et l'appli corrige toute seule un écart (commande perdue, Arduino redémarré).
   - Sans télémétrie, l'appli mémorise la dernière valeur envoyée. Après un redémarrage de l'Arduino, cliquez sur **Recaler**, qui descend la vitesse à 0 puis la remonte à la valeur du curseur.
 - **Télémétrie** : chaque ligne reçue qui commence par `{` est lue comme une trame JSON plate, par exemple `{"state":"FOLLOW","side":31,"manual_speed":50,...}`. Elle s'affiche dans le panneau *Télémétrie du robot* : état en couleur, valeurs, et « Plus de trame depuis… » si le flux s'arrête. Les trames ne vont pas dans le journal, sauf si la case *Afficher aussi la télémétrie* est cochée. Les champs `manual_speed` et `boost_speed` servent à synchroniser les curseurs.
+  - Quand personne ne pilote, l'appli demande une trame avec la commande `data` (une par seconde) et n'envoie rien d'autre tant que la réponse n'est pas arrivée : avec SoftwareSerial, le robot ne sait pas recevoir pendant qu'il émet. Si le robot envoie sa télémétrie tout seul, l'appli s'en aperçoit et ne la demande plus.
+  - Si les données reçues sont illisibles, le journal l'indique : c'est presque toujours une vitesse différente entre le sketch (`begin(...)`) et le HC-05.
 - **Journal** : `>` envoyé, `<` reçu. On peut aussi envoyer du texte libre en bas de la fenêtre.
 - **Essai sans robot** : `hc05-pilote --demo` simule une télémétrie, avec quelques trames abîmées exprès.
 
@@ -93,13 +95,18 @@ Exemples fournis :
 - [`arduino/hc05_nano`](arduino/hc05_nano/hc05_nano.ino) : test simple. `ON` / `OFF` allument ou éteignent la LED D13, et tout autre texte est renvoyé en écho.
 - [`arduino/hc05_robot`](arduino/hc05_robot/hc05_robot.ino) : robot 2 moteurs avec pont en H type L298N (`AVANT`, `ARRIERE`, `GAUCHE`, `DROITE`, `STOP`). Adaptez les broches à votre montage.
 
+### Rien ne passe : vitesse du HC-05
+
+La vitesse choisie dans l'appli ne compte pas pour un port Bluetooth. Celle qui compte est la vitesse entre le HC-05 et l'Arduino : elle est fixée dans le HC-05 (9600 d'usine en mode données ; 38400 n'est que la vitesse du mode AT) et doit être la même dans `bluetooth.begin(...)`. Sinon les commandes sont ignorées et la réception est illisible.
+
 ### Servo qui vibre avec SoftwareSerial
 
 Si le HC-05 est branché avec **SoftwareSerial** et que le robot a un **servo** : SoftwareSerial coupe les interruptions pendant chaque octet (environ 260 µs à 38400 bauds). Si cela tombe au moment où la bibliothèque Servo doit terminer l'impulsion, l'impulsion s'allonge et le servo bouge d'environ 20°. Une télémétrie régulière fait donc vibrer le servo en permanence.
 
 Remèdes, du plus simple au plus robuste :
 
-1. N'envoyer les octets que **hors de la fin d'impulsion** : le Timer1 de la bibliothèque Servo repart de 0 au début de chaque période de 20 ms, et l'impulsion dure au plus 2,4 ms. On attend donc `TCNT1 >= 5200` (2,6 ms) avant chaque octet.
+0. Le plus simple : générer l'impulsion du servo (broche D9 = OC1A) avec le **PWM matériel du Timer1** au lieu de la bibliothèque Servo. Elle ne dépend plus d'aucune interruption et ne bouge plus, quoi que fasse SoftwareSerial.
+1. Avec la bibliothèque Servo : n'envoyer les octets que **hors de la fin d'impulsion** : le Timer1 de la bibliothèque Servo repart de 0 au début de chaque période de 20 ms, et l'impulsion dure au plus 2,4 ms. On attend donc `TCNT1 >= 5200` (2,6 ms) avant chaque octet.
 2. Envoyer la télémétrie **petit à petit pendant le temps libre de la boucle**, au lieu d'un bloc bloquant.
 3. Traiter **toutes** les commandes reçues à chaque tour de boucle, sinon le tampon de 64 octets de SoftwareSerial déborde.
 4. Le plus robuste : brancher le HC-05 sur le **port série matériel** (D0/D1). Il ne bloque pas les interruptions et peut recevoir pendant qu'il émet. SoftwareSerial, lui, abîme les commandes qui arrivent pendant un envoi.

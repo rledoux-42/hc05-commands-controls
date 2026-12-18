@@ -397,6 +397,16 @@ namespace Hc05Pilote
         PanneauTelemetrie telemetrie;
         CheckBox chkTelemetrie;
         const int VitesseMin = 0, VitesseMax = 100;
+
+        // Télémétrie demandée par l'appli (commande « data ») : avec SoftwareSerial, le robot ne sait pas
+        // recevoir pendant qu'il émet. On n'envoie donc rien d'autre tant que la trame demandée n'est
+        // pas arrivée (les commandes attendent dans enAttenteEnvoi), et on ne demande rien pendant
+        // qu'on pilote. Si le robot envoie sa télémétrie tout seul, on ne la demande plus.
+        const int PeriodeDemandeMs = 1000, DelaiReponseMs = 700, CalmeAvantDemandeMs = 1000;
+        bool attenteTrame, robotPousse;
+        DateTime debutAttente, derniereDemande, dernierEnvoiCommande, premiereNonDemandee;
+        int tramesNonDemandees;
+        readonly Queue<string> enAttenteEnvoi = new Queue<string>();
         int prochainReglage;
         int delaiVitesse = 40;   // ms entre deux commandes +1/-1 (laisse respirer l'Arduino)
 
@@ -438,7 +448,12 @@ namespace Hc05Pilote
             MajFinLigne();
             btnConnexion = new Button { Text = "Connecter", Width = 110, Height = 27 };
             lblEtat = new Label { AutoSize = true, Text = "Déconnecté", ForeColor = Color.DimGray, Margin = new Padding(12, 7, 3, 3) };
-            new ToolTip().SetToolTip(btnRafraichir, "Actualiser la liste des ports");
+            var aideHaut = new ToolTip { AutoPopDelay = 20000 };
+            aideHaut.SetToolTip(btnRafraichir, "Actualiser la liste des ports");
+            aideHaut.SetToolTip(cbVitesse,
+                "Sans effet sur un port Bluetooth (HC-05 appairé) : la vitesse qui compte est celle\n" +
+                "entre le HC-05 et l'Arduino, fixée par le HC-05 (9600 d'usine) et par begin() dans le sketch.\n" +
+                "Ne sert que pour un adaptateur USB-série branché par fil.");
             if (logo != null)
             {
                 int t = (int)(28 * DeviceDpi / 96f);
@@ -597,7 +612,7 @@ namespace Hc05Pilote
             };
 
             var minuterie = new Timer { Interval = 100 };
-            minuterie.Tick += (s, e) => ViderRx(false);
+            minuterie.Tick += (s, e) => { ViderRx(false); DemanderTelemetrie(); };
             minuterie.Start();
 
             // hc05-pilote --demo : simule la télémétrie du robot (pour essayer l'appli sans robot)
@@ -1002,6 +1017,12 @@ namespace Hc05Pilote
 
             port = p;
             heureConnexion = DateTime.Now;
+            lignesIllisibles = 0;
+            alerteIllisible = false;
+            attenteTrame = robotPousse = false;
+            enAttenteEnvoi.Clear();
+            tramesNonDemandees = 0;
+            derniereDemande = dernierEnvoiCommande = DateTime.MinValue;
             foreach (var r in reglages) r.SynchroAttendue = true;   // on attend la 1re trame pour lire les vraies vitesses
             cbPort.Text = nom;
             btnConnexion.Text = "Déconnecter";
@@ -1017,6 +1038,9 @@ namespace Hc05Pilote
         void Deconnecter(string raison, bool proprement)
         {
             DesactiverMode(proprement);
+            if (proprement) FinAttenteTrame();   // envoie les commandes d'arrêt qui attendaient
+            attenteTrame = false;
+            enAttenteEnvoi.Clear();
             var p = port;
             port = null;
             foreach (var r in reglages)
@@ -1038,8 +1062,17 @@ namespace Hc05Pilote
             Journal(raison + ".");
         }
 
-        // Écrit une commande sur le port. Renvoie false si non connecté ou en cas d'erreur.
+        // Envoie une commande, ou la met en attente si le robot est en train d'envoyer la trame demandée.
+        // Renvoie false si non connecté ou en cas d'erreur.
         bool EcrirePort(string cmd)
+        {
+            if (port == null || !port.IsOpen) return false;
+            dernierEnvoiCommande = DateTime.Now;
+            if (attenteTrame) { enAttenteEnvoi.Enqueue(cmd); return true; }
+            return EcrireBrut(cmd);
+        }
+
+        bool EcrireBrut(string cmd)
         {
             if (port == null || !port.IsOpen) return false;
             try
@@ -1083,7 +1116,7 @@ namespace Hc05Pilote
         // l'Arduino de la valeur des curseurs (les deux curseurs passent à tour de rôle).
         void PasVitesse()
         {
-            if (port == null) return;
+            if (port == null || attenteTrame) return;   // le robot répond à « data » : on attend
             for (int i = 0; i < reglages.Count; i++)
             {
                 var r = reglages[(prochainReglage + i) % reglages.Count];
@@ -1132,6 +1165,50 @@ namespace Hc05Pilote
                     Math.Ceiling(r.Attente.Count * Math.Max(delaiVitesse, 16) / 1000.0) + " s)\u2026");
         }
 
+        // Appelé toutes les 100 ms : demande une trame quand personne ne pilote.
+        void DemanderTelemetrie()
+        {
+            if (port == null || robotPousse) return;
+            var maintenant = DateTime.Now;
+            if (attenteTrame)
+            {
+                if ((maintenant - debutAttente).TotalMilliseconds > DelaiReponseMs) FinAttenteTrame();   // pas de réponse
+                return;
+            }
+            bool fluxRecent = telemetrie.Trames > 0 && (maintenant - telemetrie.DerniereTrame).TotalSeconds < 5;
+            int periode = fluxRecent ? PeriodeDemandeMs : 3000;   // robot muet : on redemande moins souvent
+            if ((maintenant - derniereDemande).TotalMilliseconds < periode) return;
+            if ((maintenant - dernierEnvoiCommande).TotalMilliseconds < CalmeAvantDemandeMs) return;   // on pilote
+            if (zone.Appuyees.Count > 0) return;                                                     // touche tenue
+            if (reglages.Any(r => r.Attente.Count > 0 || r.Envoyee != r.Consigne)) return;           // curseur en cours
+            if (!EcrireBrut("data")) return;
+            derniereDemande = debutAttente = maintenant;
+            attenteTrame = true;
+        }
+
+        void FinAttenteTrame()
+        {
+            attenteTrame = false;
+            while (enAttenteEnvoi.Count > 0)
+                if (!EcrireBrut(enAttenteEnvoi.Dequeue())) break;
+        }
+
+        void TrameNonDemandee()
+        {
+            if (robotPousse || port == null) return;
+            var maintenant = DateTime.Now;
+            if (tramesNonDemandees == 0 || (maintenant - premiereNonDemandee).TotalSeconds > 2)
+            {
+                tramesNonDemandees = 0;
+                premiereNonDemandee = maintenant;
+            }
+            if (++tramesNonDemandees >= 3)
+            {
+                robotPousse = true;
+                Journal("Le robot envoie sa télémétrie tout seul : l'appli ne la demande plus.");
+            }
+        }
+
         void EnvoyerManuel()
         {
             string t = txtManuel.Text;
@@ -1168,7 +1245,9 @@ namespace Hc05Pilote
                 RecevoirLigne(t.Substring(0, i));
                 t = t.Substring(i + 1);
             }
-            if (t.Length > 0 && (tout || (DateTime.Now - dernierRx).TotalMilliseconds > 300))
+            // Reste sans fin de ligne : affiché après 300 ms de silence, ou s'il devient trop long
+            // (données illisibles qui arrivent en continu, sans jamais de fin de ligne).
+            if (t.Length > 0 && (tout || t.Length > 300 || (DateTime.Now - dernierRx).TotalMilliseconds > 300))
             {
                 RecevoirLigne(t);
                 t = "";
@@ -1176,12 +1255,40 @@ namespace Hc05Pilote
             rx.Clear().Append(t);
         }
 
+        int lignesIllisibles;
+        bool alerteIllisible;
+
         void RecevoirLigne(string brute)
         {
             string ligne = brute.Trim('\r', '\n', ' ', '\0');
             if (ligne.Length == 0) return;
+
+            // Une ligne complète reçue : le robot a fini d'émettre, on peut lui reparler.
+            if (attenteTrame) FinAttenteTrame();
+            else if (ligne.StartsWith("{")) TrameNonDemandee();
+
+            // Beaucoup de caractères bizarres = vitesse Arduino <-> HC-05 différente des deux côtés.
+            if (EstIllisible(ligne))
+            {
+                lignesIllisibles++;
+                if (lignesIllisibles >= 5 && !alerteIllisible)
+                {
+                    alerteIllisible = true;
+                    Journal("!! Données reçues illisibles : la vitesse du sketch (bluetooth.begin(...)) n'est");
+                    Journal("!! sans doute pas celle du HC-05 (9600 d'usine). Rien ne passe alors dans les deux sens.");
+                }
+                if (lignesIllisibles > 20) return;   // inutile d'inonder le journal
+            }
             bool estTelemetrie = TraiterTelemetrie(ligne);
             if (!estTelemetrie || chkTelemetrie.Checked) Journal("< " + ligne);
+        }
+
+        static bool EstIllisible(string s)
+        {
+            int bizarres = 0;
+            foreach (char c in s)
+                if (c == '\uFFFD' || (c < ' ' && c != '\t') || (c > '~' && !char.IsLetter(c))) bizarres++;
+            return bizarres * 4 > s.Length;
         }
 
         // Une ligne qui commence par « { » est une trame JSON : on l'affiche dans le panneau
