@@ -1,0 +1,5 @@
+# Fichiers compilés (refaits par pilote/build.bat ou install.bat)
+*.exe
+
+# Réglages personnels de l'application
+hc05_pilote.cfg
