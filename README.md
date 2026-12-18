@@ -92,6 +92,7 @@ N'utilisez pas D0/D1 : ce sont les broches de l'USB.
 
 Exemples fournis :
 
+- [`arduino/exemple`](arduino/exemple/exemple.ino) : pour commencer. Il suffit d'une Nano et d'un HC-05, sans moteur. Il comprend les commandes de l'appli (`avant`, `stop`, vitesses…), allume la LED quand le robot « roule », et répond à `data` par une trame JSON qui remplit le panneau de télémétrie et les curseurs de vitesse.
 - [`arduino/hc05_nano`](arduino/hc05_nano/hc05_nano.ino) : test simple. `ON` / `OFF` allument ou éteignent la LED D13, et tout autre texte est renvoyé en écho.
 - [`arduino/hc05_robot`](arduino/hc05_robot/hc05_robot.ino) : robot 2 moteurs avec pont en H type L298N (`AVANT`, `ARRIERE`, `GAUCHE`, `DROITE`, `STOP`). Adaptez les broches à votre montage.
 
