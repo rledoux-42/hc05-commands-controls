@@ -46,8 +46,11 @@ hc05 COM5 -Fin CRLF       fin de ligne envoyée : LF (défaut), CRLF, CR ou AUCU
   - **Échap** ou le passage à une autre fenêtre quittent le mode contrôle et envoient le `STOP` des touches tenues.
 - **Touches** : tableau de droite. Double-clic sur une touche puis appui sur la nouvelle touche pour la changer ; clic dans une commande pour la modifier. Toutes les touches sont possibles (flèches, Espace, Maj, chiffres…).
 - **Vitesses** : deux curseurs de 0 à 100, *Vitesse manuelle* et *Vitesse boost*. Ils envoient des commandes « +1 / −1 » (`plusmanual` / `minusmanual`, `addboost` / `minusboost`) autant de fois que nécessaire, une toutes les 20 ms. On peut les régler à la souris ou à la molette sans quitter le mode contrôle.
-  - L'appli ne peut pas lire la vitesse de l'Arduino : elle mémorise la dernière valeur envoyée. Après un redémarrage de l'Arduino, cliquez sur **Recaler**, qui descend la vitesse à 0 puis la remonte à la valeur du curseur.
+  - Si le robot envoie sa télémétrie (voir plus bas), les curseurs prennent les vraies vitesses du robot à la connexion, et l'appli corrige toute seule un écart (commande perdue, Arduino redémarré).
+  - Sans télémétrie, l'appli mémorise la dernière valeur envoyée. Après un redémarrage de l'Arduino, cliquez sur **Recaler**, qui descend la vitesse à 0 puis la remonte à la valeur du curseur.
+- **Télémétrie** : chaque ligne reçue qui commence par `{` est lue comme une trame JSON plate, par exemple `{"state":"FOLLOW","side":31,"manual_speed":50,...}`. Elle s'affiche dans le panneau *Télémétrie du robot* : état en couleur, valeurs, et « Plus de trame depuis… » si le flux s'arrête. Les trames ne vont pas dans le journal, sauf si la case *Afficher aussi la télémétrie* est cochée. Les champs `manual_speed` et `boost_speed` servent à synchroniser les curseurs.
 - **Journal** : `>` envoyé, `<` reçu. On peut aussi envoyer du texte libre en bas de la fenêtre.
+- **Essai sans robot** : `hc05-pilote --demo` simule une télémétrie, avec quelques trames abîmées exprès.
 
 ### Réglages
 
@@ -63,7 +66,7 @@ cmd_manuelle_moins=minusmanual
 vitesse_boost=50
 cmd_boost_plus=addboost
 cmd_boost_moins=minusboost
-delai_vitesse_ms=20
+delai_vitesse_ms=40
 touche=Z|AVANT|STOP
 touche=Space|STOP|
 ```
@@ -89,6 +92,17 @@ Exemples fournis :
 
 - [`arduino/hc05_nano`](arduino/hc05_nano/hc05_nano.ino) : test simple. `ON` / `OFF` allument ou éteignent la LED D13, et tout autre texte est renvoyé en écho.
 - [`arduino/hc05_robot`](arduino/hc05_robot/hc05_robot.ino) : robot 2 moteurs avec pont en H type L298N (`AVANT`, `ARRIERE`, `GAUCHE`, `DROITE`, `STOP`). Adaptez les broches à votre montage.
+
+### Servo qui vibre avec SoftwareSerial
+
+Si le HC-05 est branché avec **SoftwareSerial** et que le robot a un **servo** : SoftwareSerial coupe les interruptions pendant chaque octet (environ 260 µs à 38400 bauds). Si cela tombe au moment où la bibliothèque Servo doit terminer l'impulsion, l'impulsion s'allonge et le servo bouge d'environ 20°. Une télémétrie régulière fait donc vibrer le servo en permanence.
+
+Remèdes, du plus simple au plus robuste :
+
+1. N'envoyer les octets que **hors de la fin d'impulsion** : le Timer1 de la bibliothèque Servo repart de 0 au début de chaque période de 20 ms, et l'impulsion dure au plus 2,4 ms. On attend donc `TCNT1 >= 5200` (2,6 ms) avant chaque octet.
+2. Envoyer la télémétrie **petit à petit pendant le temps libre de la boucle**, au lieu d'un bloc bloquant.
+3. Traiter **toutes** les commandes reçues à chaque tour de boucle, sinon le tampon de 64 octets de SoftwareSerial déborde.
+4. Le plus robuste : brancher le HC-05 sur le **port série matériel** (D0/D1). Il ne bloque pas les interruptions et peut recevoir pendant qu'il émet. SoftwareSerial, lui, abîme les commandes qui arrivent pendant un envoi.
 
 ## Compiler soi-même
 

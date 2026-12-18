@@ -16,7 +16,9 @@ using System.IO.Ports;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Globalization;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("HC-05 Pilote")]
@@ -255,6 +257,123 @@ namespace Hc05Pilote
         public bool AJournaliser;
         public Curseur Curseur;
         public Label LblValeur;
+        public string CleTelemetrie;            // champ JSON qui donne la vraie valeur (ex. "manual_speed")
+        public bool SynchroAttendue;            // vrai juste après la connexion : on lira la valeur du robot
+        public DateTime DernierEnvoi = DateTime.MinValue;
+    }
+
+    // Panneau qui affiche la dernière trame de télémétrie JSON reçue du robot.
+    class PanneauTelemetrie : Control
+    {
+        public readonly List<KeyValuePair<string, string>> Valeurs = new List<KeyValuePair<string, string>>();
+        public string EtatRobot;
+        public DateTime DerniereTrame = DateTime.MinValue;
+        public int Trames, Invalides;
+
+        static readonly Dictionary<string, string> Noms = new Dictionary<string, string> {
+            { "side", "Distance côté" }, { "front", "Distance avant" }, { "consigne", "Consigne" },
+            { "error", "Erreur" }, { "turns", "Virages" }, { "loops", "Tours" },
+            { "speed_right", "Moteur droit" }, { "speed_left", "Moteur gauche" },
+            { "manual_speed", "Vitesse manuelle" }, { "boost_speed", "Vitesse boost" }, { "boost", "Boost" } };
+        static readonly Dictionary<string, string> Unites = new Dictionary<string, string> {
+            { "side", " cm" }, { "front", " cm" }, { "consigne", " cm" },
+            { "speed_right", " %" }, { "speed_left", " %" }, { "manual_speed", " %" }, { "boost_speed", " %" } };
+
+        public PanneauTelemetrie()
+        {
+            SetStyle(ControlStyles.Selectable, false);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            var t = new Timer { Interval = 500 };   // pour afficher « plus de trame depuis… »
+            t.Tick += (s, e) => { if (Trames > 0) Invalidate(); };
+            t.Start();
+        }
+
+        public static string Nom(string cle)
+        {
+            string n;
+            return Noms.TryGetValue(cle, out n) ? n : cle;
+        }
+
+        static Color CouleurEtat(string etat)
+        {
+            switch ((etat ?? "").ToUpperInvariant())
+            {
+                case "STOP": return Color.FromArgb(192, 57, 43);
+                case "FOLLOW": return Color.FromArgb(41, 128, 185);
+                case "TURN": return Color.FromArgb(230, 126, 34);
+                case "CONTROL": return Color.FromArgb(39, 174, 96);
+                default: return Color.FromArgb(127, 140, 141);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            float k = g.DpiX / 96f;
+            g.Clear(Color.FromArgb(248, 249, 251));
+            using (var p = new Pen(Color.FromArgb(210, 214, 220)))
+                g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+
+            using (var fPetit = new Font("Segoe UI", 9f))
+            using (var fGras = new Font("Segoe UI", 10f, FontStyle.Bold))
+            {
+                if (Trames == 0)
+                {
+                    TextRenderer.DrawText(g, "En attente de télémétrie\u2026\n(lignes JSON { \u2026 } envoyées par le robot)", fPetit,
+                        ClientRectangle, Color.Gray, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+                    return;
+                }
+
+                int m = (int)(8 * k), y = (int)(6 * k), hLigne = (int)(22 * k);
+                double age = (DateTime.Now - DerniereTrame).TotalSeconds;
+
+                // En-tête : état du robot + fraîcheur des données
+                if (EtatRobot != null)
+                {
+                    var tailleEtat = TextRenderer.MeasureText(EtatRobot, fGras);
+                    var r = new Rectangle(m, y, tailleEtat.Width + (int)(12 * k), hLigne);
+                    using (var b = new SolidBrush(CouleurEtat(EtatRobot))) g.FillRectangle(b, r);
+                    TextRenderer.DrawText(g, EtatRobot, fGras, r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                }
+                string fraicheur = age > 1.5 ? "Plus de trame depuis " + (int)age + " s" : "En direct";
+                if (Invalides > 0) fraicheur += "   (" + Invalides + " trame" + (Invalides > 1 ? "s" : "") + " illisible" + (Invalides > 1 ? "s" : "") + ")";
+                TextRenderer.DrawText(g, fraicheur, fPetit, new Rectangle(m, y, Width - 2 * m, hLigne),
+                    age > 1.5 ? Color.Firebrick : Color.ForestGreen, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                y += hLigne + (int)(6 * k);
+
+                // Valeurs sur 2 colonnes
+                int largeurCol = (Width - 3 * m) / 2;
+                Color couleurValeur = age > 1.5 ? Color.Gray : Color.Black;
+                for (int i = 0; i < Valeurs.Count; i++)
+                {
+                    int x = m + (i % 2) * (largeurCol + m);
+                    int yy = y + (i / 2) * hLigne;
+                    if (yy + hLigne > Height) break;
+                    var cell = new Rectangle(x, yy, largeurCol, hLigne);
+                    TextRenderer.DrawText(g, Nom(Valeurs[i].Key), fPetit, cell, Color.DimGray, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, Valeurs[i].Value, fGras, cell, couleurValeur, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                    if (i % 2 == 1 || i == Valeurs.Count - 1)
+                        using (var p = new Pen(Color.FromArgb(232, 234, 238)))
+                            g.DrawLine(p, m, yy + hLigne - 1, Width - m, yy + hLigne - 1);
+                }
+            }
+        }
+
+        public static string Formater(string cle, object v)
+        {
+            string texte;
+            if (v == null) texte = "\u2014";
+            else if (v is bool) texte = (bool)v ? "oui" : "non";
+            else if (v is string) texte = (string)v;
+            else if (v is int || v is long || v is decimal || v is double || v is float)
+                texte = Convert.ToDecimal(v).ToString("0.##", CultureInfo.GetCultureInfo("fr-FR"));
+            else texte = "\u2026";
+            string u;
+            if (!(v is bool) && v != null && Unites.TryGetValue(cle, out u)) texte += u;
+            return texte;
+        }
     }
 
     class Fenetre : Form
@@ -271,11 +390,15 @@ namespace Hc05Pilote
         string portSauve = "", vitesseSauvee = "9600", finSauvee = "LF";
 
         readonly List<ReglageVitesse> reglages = new List<ReglageVitesse> {
-            new ReglageVitesse { Cle = "manuelle", Nom = "Vitesse manuelle", CmdPlus = "plusmanual", CmdMoins = "minusmanual" },
-            new ReglageVitesse { Cle = "boost", Nom = "Vitesse boost", CmdPlus = "addboost", CmdMoins = "minusboost" } };
+            new ReglageVitesse { Cle = "manuelle", Nom = "Vitesse manuelle", CmdPlus = "plusmanual", CmdMoins = "minusmanual", CleTelemetrie = "manual_speed" },
+            new ReglageVitesse { Cle = "boost", Nom = "Vitesse boost", CmdPlus = "addboost", CmdMoins = "minusboost", CleTelemetrie = "boost_speed" } };
+        DateTime heureConnexion;
+        readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        PanneauTelemetrie telemetrie;
+        CheckBox chkTelemetrie;
         const int VitesseMin = 0, VitesseMax = 100;
         int prochainReglage;
-        int delaiVitesse = 20;   // ms entre deux commandes +1/-1 (laisse respirer l'Arduino)
+        int delaiVitesse = 40;   // ms entre deux commandes +1/-1 (laisse respirer l'Arduino)
 
         ComboBox cbPort, cbVitesse, cbFin;
         Button btnConnexion;
@@ -293,8 +416,8 @@ namespace Hc05Pilote
             AutoScaleMode = AutoScaleMode.Dpi;
             Text = "HC-05 Pilote";
             Font = new Font("Segoe UI", 9.75f);
-            ClientSize = new Size(1020, 640);
-            MinimumSize = new Size(840, 520);
+            ClientSize = new Size(1040, 720);
+            MinimumSize = new Size(860, 620);
             StartPosition = FormStartPosition.CenterScreen;
             KeyPreview = true;
             Icon logo = ChargerLogo();
@@ -332,7 +455,7 @@ namespace Hc05Pilote
             gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 36 * reglages.Count + 6));
             gauche.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
             gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 140));
             gauche.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
             btnMode = new BoutonFixe { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 11f, FontStyle.Bold) };
@@ -378,16 +501,25 @@ namespace Hc05Pilote
             gauche.Controls.Add(btnMode, 0, 0);
             gauche.Controls.Add(vitesses, 0, 1);
             gauche.Controls.Add(zone, 0, 2);
-            gauche.Controls.Add(new Label { Text = "Journal  ( > envoyé   < reçu )", Dock = DockStyle.Fill, TextAlign = ContentAlignment.BottomLeft, ForeColor = Color.DimGray }, 0, 3);
+            var enteteJournal = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = new Padding(0), WrapContents = false };
+            enteteJournal.Controls.Add(new Label { Text = "Journal  ( > envoyé   < reçu )", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 8, 20, 0) });
+            chkTelemetrie = new CheckBox { Text = "Afficher aussi la télémétrie (JSON)", AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(3, 6, 3, 0) };
+            enteteJournal.Controls.Add(chkTelemetrie);
+            gauche.Controls.Add(enteteJournal, 0, 3);
             gauche.Controls.Add(txtJournal, 0, 4);
             gauche.Controls.Add(manuel, 0, 5);
 
-            // ---- Droite : configuration des touches ----
-            var droite = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(4, 4, 8, 8) };
+            // ---- Droite : télémétrie + configuration des touches ----
+            var droite = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6, Padding = new Padding(4, 4, 8, 8) };
             droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 176));
+            droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
             droite.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-            droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+            droite.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+            var titreTelemetrie = new Label { Text = "Télémétrie du robot", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
+                                              Font = new Font("Segoe UI", 10.5f, FontStyle.Bold) };
+            telemetrie = new PanneauTelemetrie { Dock = DockStyle.Fill };
             var titre = new Label { Text = "Touches \u2192 commandes envoyées", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
                                     Font = new Font("Segoe UI", 10.5f, FontStyle.Bold) };
             grille = new DataGridView {
@@ -411,13 +543,14 @@ namespace Hc05Pilote
             var btnDefaut = new Button { Text = "Par défaut", AutoSize = true };
             boutons.Controls.AddRange(new Control[] { btnAjouter, btnTouche, btnSupprimer, btnDefaut });
             var aide = new Label { Dock = DockStyle.Fill, ForeColor = Color.DimGray, Text =
-                "Double-cliquez sur une touche pour la changer, puis appuyez sur la nouvelle touche.\n" +
-                "Cliquez dans une commande pour la modifier. « Au relâchement » vide = rien n'est envoyé.\n" +
-                "Tout est enregistré automatiquement." };
-            droite.Controls.Add(titre, 0, 0);
-            droite.Controls.Add(grille, 0, 1);
-            droite.Controls.Add(boutons, 0, 2);
-            droite.Controls.Add(aide, 0, 3);
+                "Double-clic sur une touche pour la changer, clic dans une commande pour la modifier. " +
+                "Relâchement vide = rien n'est envoyé." };
+            droite.Controls.Add(titreTelemetrie, 0, 0);
+            droite.Controls.Add(telemetrie, 0, 1);
+            droite.Controls.Add(titre, 0, 2);
+            droite.Controls.Add(grille, 0, 3);
+            droite.Controls.Add(boutons, 0, 4);
+            droite.Controls.Add(aide, 0, 5);
 
             split = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel2 };
             split.Panel1.Controls.Add(gauche);
@@ -466,6 +599,27 @@ namespace Hc05Pilote
             var minuterie = new Timer { Interval = 100 };
             minuterie.Tick += (s, e) => ViderRx(false);
             minuterie.Start();
+
+            // hc05-pilote --demo : simule la télémétrie du robot (pour essayer l'appli sans robot)
+            if (Environment.GetCommandLineArgs().Skip(1).Any(a => a.Equals("--demo", StringComparison.OrdinalIgnoreCase)))
+            {
+                var hasard = new Random();
+                int n = 0;
+                var demo = new Timer { Interval = 100 };
+                demo.Tick += (s, e) =>
+                {
+                    n++;
+                    string[] etats = { "STOP", "FOLLOW", "TURN", "CONTROL" };
+                    string trame = "{\"state\":\"" + etats[(n / 40) % 4] + "\",\"side\":" + (30 + hasard.Next(-5, 6)) +
+                        ",\"front\":" + (60 + (n % 50)) + ",\"consigne\":30,\"error\":" + hasard.Next(-10, 11) +
+                        ",\"turns\":" + ((n / 40) % 4) + ",\"loops\":" + (n / 160) + ",\"speed_right\":50,\"speed_left\":48" +
+                        ",\"manual_speed\":50,\"boost_speed\":80,\"boost\":" + ((n / 25) % 2 == 0 ? "false" : "true") + "}";
+                    if (n % 37 == 0) trame = trame.Substring(0, trame.Length / 2);   // trame abîmée, comme sur une vraie liaison
+                    RecevoirLigne(trame);
+                };
+                demo.Start();
+                Text += "  (démo : télémétrie simulée)";
+            }
 
             var minuterieVitesse = new Timer { Interval = delaiVitesse };
             minuterieVitesse.Tick += (s, e) => PasVitesse();
@@ -847,6 +1001,8 @@ namespace Hc05Pilote
             if (IsDisposed) { try { p.Close(); } catch { } return; }
 
             port = p;
+            heureConnexion = DateTime.Now;
+            foreach (var r in reglages) r.SynchroAttendue = true;   // on attend la 1re trame pour lire les vraies vitesses
             cbPort.Text = nom;
             btnConnexion.Text = "Déconnecter";
             btnConnexion.Enabled = true;
@@ -916,6 +1072,7 @@ namespace Hc05Pilote
                 r.Curseur.Afficher(r.Consigne);
                 r.LblValeur.Text = r.Consigne.ToString();
                 r.AJournaliser = false;
+                r.DernierEnvoi = DateTime.Now;
                 Sauver();
             }
         }
@@ -930,6 +1087,13 @@ namespace Hc05Pilote
             for (int i = 0; i < reglages.Count; i++)
             {
                 var r = reglages[(prochainReglage + i) % reglages.Count];
+                if (r.SynchroAttendue)
+                {
+                    // Juste après la connexion, on attend la télémétrie pour connaître la vraie vitesse.
+                    // Sans télémétrie au bout de 1,5 s, on fait confiance à la dernière valeur mémorisée.
+                    if ((DateTime.Now - heureConnexion).TotalSeconds < 1.5) continue;
+                    r.SynchroAttendue = false;
+                }
                 string cmd = null;
                 int apres = r.Envoyee;
                 if (r.Attente.Count > 0) cmd = r.Attente.Peek();
@@ -949,6 +1113,7 @@ namespace Hc05Pilote
                 if (!EcrirePort(cmd)) return;
                 if (r.Attente.Count > 0) r.Attente.Dequeue(); else r.Envoyee = apres;
                 r.AJournaliser = true;
+                r.DernierEnvoi = DateTime.Now;
                 prochainReglage = (prochainReglage + i + 1) % reglages.Count;
                 return;
             }
@@ -1000,17 +1165,85 @@ namespace Hc05Pilote
             int i;
             while ((i = t.IndexOf('\n')) >= 0)
             {
-                string ligne = t.Substring(0, i).TrimEnd('\r');
-                if (ligne.Length > 0) Journal("< " + ligne);
+                RecevoirLigne(t.Substring(0, i));
                 t = t.Substring(i + 1);
             }
             if (t.Length > 0 && (tout || (DateTime.Now - dernierRx).TotalMilliseconds > 300))
             {
-                string ligne = t.TrimEnd('\r');
-                if (ligne.Length > 0) Journal("< " + ligne);
+                RecevoirLigne(t);
                 t = "";
             }
             rx.Clear().Append(t);
+        }
+
+        void RecevoirLigne(string brute)
+        {
+            string ligne = brute.Trim('\r', '\n', ' ', '\0');
+            if (ligne.Length == 0) return;
+            bool estTelemetrie = TraiterTelemetrie(ligne);
+            if (!estTelemetrie || chkTelemetrie.Checked) Journal("< " + ligne);
+        }
+
+        // Une ligne qui commence par « { » est une trame JSON : on l'affiche dans le panneau
+        // et on s'en sert pour connaître les vraies vitesses du robot.
+        bool TraiterTelemetrie(string ligne)
+        {
+            if (!ligne.StartsWith("{")) return false;
+            Dictionary<string, object> d = null;
+            try { d = json.DeserializeObject(ligne) as Dictionary<string, object>; } catch { }
+            if (d == null)
+            {
+                telemetrie.Invalides++;     // trame abîmée (perte d'octets sur la liaison) : comptée, pas affichée
+                telemetrie.Invalidate();
+                return true;
+            }
+
+            telemetrie.Trames++;
+            telemetrie.DerniereTrame = DateTime.Now;
+            telemetrie.Valeurs.Clear();
+            telemetrie.EtatRobot = null;
+            foreach (var kv in d)
+            {
+                if (kv.Key == "state" && kv.Value is string) { telemetrie.EtatRobot = (string)kv.Value; continue; }
+                telemetrie.Valeurs.Add(new KeyValuePair<string, string>(kv.Key, PanneauTelemetrie.Formater(kv.Key, kv.Value)));
+            }
+            telemetrie.Invalidate();
+
+            foreach (var r in reglages)
+            {
+                object v;
+                if (r.CleTelemetrie != null && d.TryGetValue(r.CleTelemetrie, out v) &&
+                    (v is int || v is long || v is decimal || v is double))
+                    SynchroniserVitesse(r, (int)Math.Round(Convert.ToDouble(v)));
+            }
+            return true;
+        }
+
+        void SynchroniserVitesse(ReglageVitesse r, int surRobot)
+        {
+            if (port == null) return;   // (mode --demo : pas de robot à synchroniser)
+            surRobot = Math.Max(VitesseMin, Math.Min(VitesseMax, surRobot));
+            if (r.SynchroAttendue)
+            {
+                // Première trame après la connexion : le curseur prend la vraie valeur du robot.
+                r.SynchroAttendue = false;
+                r.Attente.Clear();
+                r.Envoyee = r.Consigne = surRobot;
+                r.Curseur.Afficher(surRobot);
+                r.LblValeur.Text = surRobot.ToString();
+                Journal(r.Nom + " lue sur le robot : " + surRobot);
+                Sauver();
+                return;
+            }
+            // Ensuite, quand rien n'est en cours d'envoi, on vérifie que le robot a bien la valeur prévue
+            // (commandes perdues, Arduino redémarré...). Si non, on corrige : le curseur a le dernier mot.
+            bool auRepos = r.Attente.Count == 0 && r.Envoyee == r.Consigne &&
+                           (DateTime.Now - r.DernierEnvoi).TotalMilliseconds > 2500;   // laisse le robot finir de traiter
+            if (auRepos && surRobot != r.Envoyee)
+            {
+                Journal(r.Nom + " : le robot indique " + surRobot + " au lieu de " + r.Envoyee + ", correction.");
+                r.Envoyee = surRobot;
+            }
         }
 
         void Etat(string texte, Color couleur)
